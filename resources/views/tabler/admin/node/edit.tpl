@@ -74,6 +74,7 @@
                                         <option value="15" {if $node->sort === 15}selected{/if}>Hysteria 2</option>
                                         <option value="11" {if $node->sort === 11}selected{/if}>Vmess</option>
                                         <option value="2" {if $node->sort === 2}selected{/if}>TUIC</option>
+                                        <option value="16" {if $node->sort === 16}selected{/if}>AnyTLS</option>
                                         <option value="1" {if $node->sort === 1}selected{/if}>Shadowsocks2022</option>
                                         <option value="0" {if $node->sort === 0}selected{/if}>Shadowsocks</option>
                                     </select>
@@ -244,6 +245,13 @@
 
     {literal}
     $('#sort').on('change', function () {
+        if (['2', '16'].includes($(this).val()) && Object.keys(editor.get()).length === 0) {
+            const config = {offset_port_node: '443', offset_port_user: '443', host: '', allow_insecure: false};
+            if ($(this).val() === '2') {
+                config.congestion_control = 'bbr';
+            }
+            editor.set(config);
+        }
         if ($(this).val() === '15' && Object.keys(editor.get()).length === 0) {
             editor.set({
                 offset_port_node: '443',

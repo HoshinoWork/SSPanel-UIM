@@ -9,6 +9,7 @@ use App\Models\Config;
 use App\Models\Node;
 use App\Services\I18n;
 use App\Services\Notification;
+use App\Services\Subscribe\TlsProxy;
 use App\Utils\Tools;
 use GuzzleHttp\Exception\GuzzleException;
 use Psr\Http\Message\ResponseInterface;
@@ -388,6 +389,14 @@ final class NodeController extends BaseController
             }
 
             return null;
+        }
+
+        if ($sort === 2 || $sort === 16) {
+            $object = $raw === '' ? new \stdClass() : (is_string($raw) ? json_decode($raw) : null);
+
+            return is_object($object)
+                ? TlsProxy::validate($sort, (array) $object)
+                : 'custom_config 必须是有效的 JSON 对象';
         }
 
         if ($sort !== 15) {

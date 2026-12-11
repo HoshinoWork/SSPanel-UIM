@@ -62,6 +62,7 @@
                                         <option value="15">Hysteria 2</option>
                                         <option value="11">Vmess</option>
                                         <option value="2">TUIC</option>
+                                        <option value="16">AnyTLS</option>
                                         <option value="1">Shadowsocks2022</option>
                                         <option value="0">Shadowsocks</option>
                                     </select>
@@ -196,6 +197,13 @@
 
     {literal}
     $('#sort').on('change', function () {
+        if (['2', '16'].includes($(this).val()) && Object.keys(editor.get()).length === 0) {
+            const config = {offset_port_node: '443', offset_port_user: '443', host: '', allow_insecure: false};
+            if ($(this).val() === '2') {
+                config.congestion_control = 'bbr';
+            }
+            editor.set(config);
+        }
         if ($(this).val() === '15' && Object.keys(editor.get()).length === 0) {
             editor.set({
                 offset_port_node: '443',

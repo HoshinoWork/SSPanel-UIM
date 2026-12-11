@@ -74,24 +74,8 @@ final class Clash extends Base
 
                     break;
                 case 2:
-                    $tuic_port = $node_custom_config['offset_port_user'] ??
-                        ($node_custom_config['offset_port_node'] ?? 443);
-                    $host = $node_custom_config['host'] ?? '';
-                    $congestion_control = $node_custom_config['congestion_control'] ?? 'bbr';
-                    // Only Clash.Meta core has TUIC support
-                    // Tuic V5 Only
-                    $node = [
-                        'name' => $node_raw->name,
-                        'type' => 'tuic',
-                        'server' => $node_raw->server,
-                        'port' => (int) $tuic_port,
-                        'password' => $user->passwd,
-                        'uuid' => $user->uuid,
-                        'sni' => $host,
-                        'congestion-controller' => $congestion_control,
-                        'reduce-rtt' => true,
-                    ];
-
+                case 16:
+                    $node = TlsProxy::mihomo($node_raw, $user, is_array($node_custom_config) ? $node_custom_config : []);
                     break;
                 case 11:
                     if (Vless::enabled($node_custom_config)) {

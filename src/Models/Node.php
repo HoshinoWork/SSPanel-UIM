@@ -88,6 +88,7 @@ final class Node extends Model
             11 => 'Vmess',
             14 => 'Trojan',
             15 => 'Hysteria 2',
+            16 => 'AnyTLS',
             default => '未知',
         };
     }

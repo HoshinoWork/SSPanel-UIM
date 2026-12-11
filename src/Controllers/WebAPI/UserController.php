@@ -25,13 +25,23 @@ use function date;
 use function filter_var;
 use function in_array;
 use function is_array;
+use function is_int;
+use function is_string;
 use function json_decode;
+use function preg_match;
+use function str_contains;
 use function time;
 use const FILTER_VALIDATE_INT;
 use const SORT_REGULAR;
 
 final class UserController extends BaseController
 {
+    private function usesSingBoxProxy(ServerRequest $request, Node $node): bool
+    {
+        return in_array((int) $node->sort, [2, 16], true) &&
+            str_contains($request->getHeaderLine('X-XrayR-Capabilities'), 'singbox-proxy-v1');
+    }
+
     /**
      * GET /mod_mu/users
      */
@@ -86,14 +96,31 @@ final class UserController extends BaseController
             'uuid',
         ]);
 
-        $keys_unset = match ($node->sort) {
-            15, 14, 11 => ['u', 'd', 'transfer_enable', 'method', 'port', 'passwd', 'node_iplimit'],
-            2 => ['u', 'd', 'transfer_enable', 'method', 'port', 'node_iplimit'],
-            1 => ['u', 'd', 'transfer_enable', 'method', 'port', 'uuid', 'node_iplimit'],
-            default => ['u', 'd', 'transfer_enable', 'uuid', 'node_iplimit']
+        $singBox = $this->usesSingBoxProxy($request, $node);
+        $keys_unset = match ((int) $node->sort) {
+            15, 14, 11 => ['u', 'd', 'transfer_enable', 'method', 'port', 'passwd'],
+            2 => ['u', 'd', 'transfer_enable', 'method', 'port'],
+            1, 16 => ['u', 'd', 'transfer_enable', 'method', 'port', 'uuid'],
+            default => ['u', 'd', 'transfer_enable', 'uuid'],
         };
+        if (! $singBox) {
+            $keys_unset[] = 'node_iplimit';
+        }
 
         $users = [];
+        $aliveIpCounts = [];
+        if ($users_raw->isNotEmpty()) {
+            $aliveIps = (new OnlineLog())
+                ->whereIn('user_id', $users_raw->pluck('id'))
+                ->where('last_time', '>', time() - 90);
+            if ($singBox) {
+                $aliveIps->where('node_id', '<>', $node->id);
+            }
+            $aliveIpCounts = $aliveIps->selectRaw('user_id, COUNT(*) AS alive_ip')
+                ->groupBy('user_id')
+                ->pluck('alive_ip', 'user_id')
+                ->all();
+        }
 
         foreach ($users_raw as $user_raw) {
             if ($user_raw->transfer_enable <= $user_raw->u + $user_raw->d) {
@@ -105,14 +132,12 @@ final class UserController extends BaseController
                 }
             }
 
-            if ($user_raw->node_iplimit !== 0 &&
-                $user_raw->node_iplimit <
-                (new OnlineLog())
-                    ->where('user_id', $user_raw->id)
-                    ->where('last_time', '>', time() - 90)
-                    ->count()
-            ) {
+            $aliveIp = (int) ($aliveIpCounts[$user_raw->id] ?? 0);
+            if ((int) $user_raw->node_iplimit !== 0 && $user_raw->node_iplimit < $aliveIp) {
                 continue;
+            }
+            if ($singBox) {
+                $user_raw->alive_ip = $aliveIp;
             }
 
             if ($node->sort === 1) {
@@ -141,13 +166,20 @@ final class UserController extends BaseController
      */
     public function addTraffic(ServerRequest $request, Response $response, array $args): ResponseInterface
     {
-        $data = json_decode($request->getBody()->__toString());
+        $payload = json_decode($request->getBody()->__toString());
 
-        if (! $data || ! is_array($data->data)) {
+        if (! is_array($payload->data ?? null)) {
             return ResponseHelper::error($response, 'Invalid data.');
         }
 
-        $data = $data->data;
+        $reportId = $payload->report_id ?? null;
+        if ($reportId !== null && (! is_string($reportId) || preg_match('/^[a-f0-9]{32}$/D', $reportId) !== 1)) {
+            return ResponseHelper::error($response, 'Invalid report id.');
+        }
+        $canFinalizeDisabledNode = $reportId !== null &&
+            str_contains($request->getHeaderLine('X-XrayR-Capabilities'), 'traffic-report-id-v1');
+
+        $data = $payload->data;
         $node_id = $request->getQueryParam('node_id');
         $node = (new Node())->find($node_id);
 
@@ -155,8 +187,19 @@ final class UserController extends BaseController
             return ResponseHelper::error($response, 'Node not found.');
         }
 
-        if ($node->type === 0) {
+        if ((int) $node->type === 0 && ! $canFinalizeDisabledNode) {
             return ResponseHelper::error($response, 'Node is not enabled.');
+        }
+
+        $singBox = $this->usesSingBoxProxy($request, $node);
+        if ($singBox) {
+            foreach ($data as $log) {
+                if (! is_int($log->user_id ?? null) || $log->user_id <= 0 ||
+                    ! is_int($log->u ?? null) || $log->u < 0 || ! is_int($log->d ?? null) || $log->d < 0
+                ) {
+                    return ResponseHelper::error($response, 'Invalid traffic item.');
+                }
+            }
         }
 
         $rate = 1;
@@ -184,7 +227,15 @@ final class UserController extends BaseController
         $is_traffic_log = Config::obtain('traffic_log');
 
         // 整批一个事务，要么全落要么全不落；先按 id 升序一次锁住本批用户，两个节点同时上报交叠用户时取锁顺序一致，且锁在任何一致性读之前取得，HourlyUsage 的读改写由用户行锁串行化；库中不存在的用户整条忽略，不记入用户、HourlyUsage、节点流量与在线人数
-        DB::connection()->transaction(static function () use ($data, $node, $rate, $is_traffic_log): void {
+        $duplicate = DB::connection()->transaction(static function () use ($data, $node, $rate, $is_traffic_log, $reportId, $singBox): bool {
+            if ($reportId !== null && DB::table('xrayr_traffic_reports')->insertOrIgnore([
+                'report_id' => $reportId,
+                'node_id' => $node->id,
+                'created_at' => date('Y-m-d H:i:s'),
+            ]) === 0) {
+                return true;
+            }
+
             $ids = [];
 
             foreach ($data as $log) {
@@ -249,13 +300,13 @@ final class UserController extends BaseController
                 $sum += $u + $d;
             }
 
-            (new Node())->where('id', $node->id)->incrementEach(
-                ['node_bandwidth' => $sum],
-                ['online_user' => count($logs) - 1]
-            );
+            $online = $singBox ? [] : ['online_user' => count($logs) - 1];
+            (new Node())->where('id', $node->id)->incrementEach(['node_bandwidth' => $sum], $online);
+
+            return false;
         }, 3);
 
-        return ResponseHelper::success($response, 'ok');
+        return ResponseHelper::success($response, $duplicate ? 'duplicate' : 'ok');
     }
 
     /**
@@ -281,6 +332,7 @@ final class UserController extends BaseController
             return ResponseHelper::error($response, 'Node is not enabled.');
         }
 
+        $onlineUsers = [];
         foreach ($data as $log) {
             $ip = (string) $log?->ip;
             $user_id = (int) $log?->user_id;
@@ -304,6 +356,11 @@ final class UserController extends BaseController
                 ['user_id', 'ip'],
                 ['node_id', 'last_time']
             );
+            $onlineUsers[$user_id] = true;
+        }
+
+        if ($this->usesSingBoxProxy($request, $node)) {
+            $node->update(['online_user' => count($onlineUsers)]);
         }
 
         return ResponseHelper::success($response, 'ok');

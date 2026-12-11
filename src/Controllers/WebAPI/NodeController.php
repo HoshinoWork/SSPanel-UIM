@@ -11,6 +11,7 @@ use Psr\Http\Message\ResponseInterface;
 use Slim\Http\Response;
 use Slim\Http\ServerRequest;
 use function json_decode;
+use function str_contains;
 use const JSON_UNESCAPED_SLASHES;
 use const VERSION;
 
@@ -24,11 +25,14 @@ final class NodeController extends BaseController
         $node_id = $args['id'];
         $node = (new Node())->find($node_id);
 
+        $capabilities = $request->getHeaderLine('X-XrayR-Capabilities');
+        $supportsNodeState = str_contains($capabilities, 'node-state-v1');
+
         if ($node === null) {
-            return ResponseHelper::error($response, 'Node not found.');
+            return ResponseHelper::error($response, 'Node not found.', str_contains($capabilities, 'singbox-proxy-v1') ? 404 : 200);
         }
 
-        if ($node->type === 0) {
+        if ((int) $node->type === 0 && ! $supportsNodeState) {
             return ResponseHelper::error($response, 'Node is not enabled.');
         }
 
@@ -40,6 +44,11 @@ final class NodeController extends BaseController
             'type' => $_ENV['appName'],
             'version' => $this->convertVersionFormat(VERSION),
         ];
+
+        if ($supportsNodeState) {
+            $limit = (int) $node->node_bandwidth_limit;
+            $data['enabled'] = (int) $node->type !== 0 && ($limit === 0 || (int) $node->node_bandwidth < $limit);
+        }
 
         return ResponseHelper::successWithDataEtag($request, $response, $data);
     }

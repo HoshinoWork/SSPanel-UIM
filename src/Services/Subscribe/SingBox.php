@@ -64,30 +64,8 @@ final class SingBox extends Base
 
                     break;
                 case 2:
-                    $tuic_port = $node_custom_config['offset_port_user'] ??
-                        ($node_custom_config['offset_port_node'] ?? 443);
-                    $host = $node_custom_config['host'] ?? '';
-                    $allow_insecure = $node_custom_config['allow_insecure'] ?? false;
-                    $congestion_control = $node_custom_config['congestion_control'] ?? 'bbr';
-
-                    $node = [
-                        'type' => 'tuic',
-                        'tag' => $node_raw->name,
-                        'server' => $node_raw->server,
-                        'server_port' => (int) $tuic_port,
-                        'uuid' => $user->uuid,
-                        'password' => $user->passwd,
-                        'congestion_control' => $congestion_control,
-                        'zero_rtt_handshake' => true,
-                        'tls' => [
-                            'enabled' => true,
-                            'server_name' => $host,
-                            'insecure' => (bool) $allow_insecure,
-                        ],
-                    ];
-
-                    $node['tls'] = array_filter($node['tls']);
-
+                case 16:
+                    $node = TlsProxy::singBox($node_raw, $user, is_array($node_custom_config) ? $node_custom_config : []);
                     break;
                 case 11:
                     if (Vless::enabled($node_custom_config)) {
