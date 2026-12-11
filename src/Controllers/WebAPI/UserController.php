@@ -36,12 +36,6 @@ use const SORT_REGULAR;
 
 final class UserController extends BaseController
 {
-    private function usesSingBoxProxy(ServerRequest $request, Node $node): bool
-    {
-        return in_array((int) $node->sort, [2, 16], true) &&
-            str_contains($request->getHeaderLine('X-XrayR-Capabilities'), 'singbox-proxy-v1');
-    }
-
     /**
      * GET /mod_mu/users
      */
@@ -402,5 +396,11 @@ final class UserController extends BaseController
         }
 
         return ResponseHelper::success($response, 'ok');
+    }
+
+    private function usesSingBoxProxy(ServerRequest $request, Node $node): bool
+    {
+        return in_array((int) $node->sort, [2, 16], true) &&
+            str_contains($request->getHeaderLine('X-XrayR-Capabilities'), 'singbox-proxy-v1');
     }
 }
