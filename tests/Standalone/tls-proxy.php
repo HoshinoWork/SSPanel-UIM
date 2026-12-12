@@ -61,7 +61,9 @@ DB::statement('CREATE TABLE online_log (
 DB::statement('CREATE TABLE xrayr_traffic_reports (
     report_id TEXT, node_id INTEGER, created_at TEXT, PRIMARY KEY (report_id, node_id)
 )');
+DB::statement('CREATE TABLE hourly_usage (id INTEGER PRIMARY KEY, user_id INTEGER, date TEXT, usage TEXT)');
 DB::statement('CREATE TABLE config (item TEXT, value TEXT, type TEXT)');
+DB::table('config')->insert(['item' => 'traffic_log', 'type' => 'bool', 'value' => '1']);
 $user = (object) [
     'id' => 10, 'uuid' => '123e4567-e89b-42d3-a456-426614174000', 'passwd' => 'test-node-password',
     'class' => 0, 'node_group' => 0, 'is_admin' => 0,
@@ -100,6 +102,47 @@ foreach ([2 => 'tuic', 16 => 'anytls'] as $sort => $protocol) {
     verify($credential['passwd'] === $user->passwd, 'wrong password field');
     verify(($credential['uuid'] ?? null) === ($sort === 2 ? $user->uuid : null), 'wrong UUID field');
 
+    $list = static function () use ($userController, $request, $responses): array {
+        $reply = $userController->index($request, $responses->createResponse(), []);
+
+        return json_decode((string) $reply->getBody(), true)['data'];
+    };
+    $account = DB::table('user')->where('id', 10);
+    $original = (array) DB::table('user')->find(10);
+    foreach ([
+        ['is_banned' => 1],
+        ['class_expire' => '2000-01-01'],
+        ['transfer_enable' => $original['u'] + $original['d']],
+    ] as $changes) {
+        $account->update($changes);
+        verify($list() === [], 'unauthorized user returned for ' . json_encode($changes));
+        $account->update($original);
+    }
+    $account->update(['transfer_enable' => 0, 'node_speedlimit' => 20]);
+    $_ENV['keep_connect'] = true;
+    verify($list()[0]['node_speedlimit'] === 1, 'exhausted user retained full speed');
+    $_ENV['keep_connect'] = false;
+    $account->update($original);
+    Node::query()->whereKey($sort)->update(['node_class' => 2, 'node_group' => 3]);
+    $account->update(['class' => 1, 'node_group' => 3]);
+    verify($list() === [], 'insufficient class');
+    $account->update(['class' => 2, 'node_group' => 4]);
+    verify($list() === [], 'wrong node group');
+    $account->update(['class' => 2, 'node_group' => 3]);
+    verify(count($list()) === 1, 'matching user excluded');
+    $account->update([
+        'class' => 0, 'node_group' => 0, 'is_admin' => 1, 'is_banned' => 1, 'class_expire' => '2000-01-01',
+        'transfer_enable' => 0, 'node_speedlimit' => 20, 'node_iplimit' => 2,
+    ]);
+    foreach ([true, false] as $keep) {
+        $_ENV['keep_connect'] = $keep;
+        $admins = $list();
+        verify(count($admins) === 1 && $admins[0]['node_speedlimit'] === 20 && $admins[0]['node_iplimit'] === 2, 'admin access or explicit caps changed');
+        verify(! isset($admins[0]['is_admin']), 'admin status leaked to backend');
+    }
+    Node::query()->whereKey($sort)->update(['node_class' => 0, 'node_group' => 0]);
+    $account->update($original);
+
     $profile = json_decode(Subscribe::getContent($user, 'singbox'), true);
     $outbound = $profile['outbounds'][2];
     verify($outbound['type'] === $protocol && $outbound['password'] === $credential['passwd'], 'sing-box auth mismatch');
@@ -127,6 +170,19 @@ foreach ([2 => 'tuic', 16 => 'anytls'] as $sort => $protocol) {
     verify($credential['node_iplimit'] === 1 && $credential['alive_ip'] === 0, 'sing-box local IP limit changed');
     DB::table('user')->where('id', 10)->update(['node_iplimit' => 0]);
     $payload = ['report_id' => str_repeat('a', 32), 'data' => [['user_id' => 10, 'u' => 11, 'd' => 20]]];
+    foreach ([
+        ['data' => $payload['data']],
+        ['report_id' => str_repeat('f', 32), 'data' => [['user_id' => 10, 'u' => -1, 'd' => 0]]],
+        ['report_id' => str_repeat('f', 32), 'data' => [['user_id' => 10, 'u' => 1, 'd' => PHP_INT_MAX]]],
+        ['report_id' => str_repeat('f', 32), 'data' => array_merge($payload['data'], $payload['data'])],
+    ] as $invalid) {
+        $bad = $request->withBody($factory->createStream(json_encode($invalid)));
+        $reply = $userController->addTraffic($bad, $responses->createResponse(), []);
+        verify(json_decode((string) $reply->getBody(), true)['ret'] === 0, 'invalid report accepted');
+    }
+    verify(DB::table('xrayr_traffic_reports')->where('node_id', $sort)->count() === 0, 'invalid report claimed an ID');
+    Node::query()->whereKey($sort)->update(['traffic_rate' => 1.5]);
+    $rawBefore = array_sum(json_decode(DB::table('hourly_usage')->value('usage') ?? '[]', true));
     $traffic = $request->withBody($factory->createStream(json_encode($payload)));
     foreach (['ok', 'duplicate'] as $message) {
         $reply = $userController->addTraffic($traffic, $responses->createResponse(), []);
@@ -134,6 +190,12 @@ foreach ([2 => 'tuic', 16 => 'anytls'] as $sort => $protocol) {
     }
     verify((int) Node::query()->findOrFail($sort)->node_bandwidth === 31, 'traffic billed more than once');
     verify((int) Node::query()->findOrFail($sort)->online_user === 1, 'traffic report overwrote online user count');
+    $charged = DB::table('user')->find(10);
+    verify($charged->u - $original['u'] === 17 && $charged->d - $original['d'] === 30, 'incorrect fractional rate');
+    verify($charged->transfer_today - $original['transfer_today'] === 47, 'daily billed total mismatch');
+    verify($charged->transfer_total - $original['transfer_total'] === 31, 'raw user total mismatch');
+    verify(array_sum(json_decode(DB::table('hourly_usage')->value('usage'), true)) === $rawBefore + 31, 'hourly log mismatch');
+    Node::query()->whereKey($sort)->update(['traffic_rate' => 0]);
     $savedReports = DB::table('xrayr_traffic_reports')->where('node_id', $sort)->count();
     DB::statement("CREATE TRIGGER fail_test_traffic BEFORE UPDATE OF u ON user BEGIN SELECT RAISE(ABORT, 'test failure'); END");
     $payload['report_id'] = str_repeat('b', 32);
@@ -161,6 +223,24 @@ foreach ([2 => 'tuic', 16 => 'anytls'] as $sort => $protocol) {
     $reply = $userController->addTraffic($late, $responses->createResponse(), []);
     verify(json_decode((string) $reply->getBody(), true)['msg'] === 'ok', 'retry after rollback or disable was lost');
     verify((int) Node::query()->findOrFail($sort)->node_bandwidth === 62, 'retry traffic was not billed');
+    $free = DB::table('user')->find(10);
+    verify($free->u === $charged->u && $free->d === $charged->d && $free->transfer_today === $charged->transfer_today, 'zero rate billed');
+    verify($free->transfer_total === $charged->transfer_total + 31, 'zero rate dropped raw traffic');
+    // Both directions have a half-byte remainder. Rounding the combined
+    // traffic separately would make the daily counter differ by one byte.
+    $account->update(['is_admin' => 1, 'transfer_enable' => 0]);
+    Node::query()->whereKey($sort)->update(['type' => 1, 'traffic_rate' => 1.5]);
+    $adminBatch = [
+        'report_id' => str_repeat('c', 32),
+        'data' => [['user_id' => 10, 'u' => 1, 'd' => 1]],
+    ];
+    $reply = $userController->addTraffic($request->withBody($factory->createStream(json_encode($adminBatch))), $responses->createResponse(), []);
+    verify(json_decode((string) $reply->getBody(), true)['ret'] === 1, 'admin report rejected');
+    $billed = DB::table('user')->find(10);
+    verify($billed->u === $free->u + 2 && $billed->d === $free->d + 2, 'admin traffic not charged');
+    verify($billed->transfer_today === $free->transfer_today + 4, 'incorrect daily rounding');
+    verify(count($list()) === 1, 'admin quota blocked access');
+    $account->update(['is_admin' => 0, 'transfer_enable' => $original['transfer_enable']]);
     Node::query()->whereKey($sort)->delete();
     $reply = $nodeController->getInfo($request, $responses->createResponse(), ['id' => $sort]);
     verify($reply->getStatusCode() === 404, 'deleted node not communicated');

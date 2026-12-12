@@ -29,9 +29,11 @@ use function is_int;
 use function is_string;
 use function json_decode;
 use function preg_match;
+use function round;
 use function str_contains;
 use function time;
 use const FILTER_VALIDATE_INT;
+use const PHP_INT_MAX;
 use const SORT_REGULAR;
 
 final class UserController extends BaseController
@@ -79,6 +81,7 @@ final class UserController extends BaseController
             1
         )->get([
             'id',
+            'is_admin',
             'u',
             'd',
             'transfer_enable',
@@ -97,6 +100,7 @@ final class UserController extends BaseController
             1, 16 => ['u', 'd', 'transfer_enable', 'method', 'port', 'uuid'],
             default => ['u', 'd', 'transfer_enable', 'uuid'],
         };
+        $keys_unset[] = 'is_admin';
         if (! $singBox) {
             $keys_unset[] = 'node_iplimit';
         }
@@ -117,7 +121,9 @@ final class UserController extends BaseController
         }
 
         foreach ($users_raw as $user_raw) {
-            if ($user_raw->transfer_enable <= $user_raw->u + $user_raw->d) {
+            // Admin access survives quota exhaustion. Explicit speed and IP caps still apply.
+            $admin = $singBox && (int) $user_raw->is_admin === 1;
+            if (! $admin && $user_raw->transfer_enable <= $user_raw->u + $user_raw->d) {
                 if ($_ENV['keep_connect']) {
                     // 流量耗尽用户限速至 1Mbps
                     $user_raw->node_speedlimit = 1;
@@ -186,14 +192,8 @@ final class UserController extends BaseController
         }
 
         $singBox = $this->usesSingBoxProxy($request, $node);
-        if ($singBox) {
-            foreach ($data as $log) {
-                if (! is_int($log->user_id ?? null) || $log->user_id <= 0 ||
-                    ! is_int($log->u ?? null) || $log->u < 0 || ! is_int($log->d ?? null) || $log->d < 0
-                ) {
-                    return ResponseHelper::error($response, 'Invalid traffic item.');
-                }
-            }
+        if ($singBox && ($reportId === null || $data === [])) {
+            return ResponseHelper::error($response, 'Missing traffic batch.');
         }
 
         $rate = 1;
@@ -216,6 +216,22 @@ final class UserController extends BaseController
             );
         } else {
             $rate = $node->traffic_rate;
+        }
+
+        if ($singBox) {
+            $seen = [];
+            $remaining = PHP_INT_MAX;
+            foreach ($data as $log) {
+                if (! is_int($log->user_id ?? null) || $log->user_id <= 0 || isset($seen[$log->user_id]) ||
+                    ! is_int($log->u ?? null) || $log->u < 0 || $log->u > $remaining ||
+                    ! is_int($log->d ?? null) || $log->d < 0 || $log->d > $remaining - $log->u ||
+                    $rate < 0 || ($log->u + $log->d) * $rate >= PHP_INT_MAX
+                ) {
+                    return ResponseHelper::error($response, 'Invalid traffic item.');
+                }
+                $remaining -= $log->u + $log->d;
+                $seen[$log->user_id] = true;
+            }
         }
 
         $is_traffic_log = Config::obtain('traffic_log');
@@ -278,6 +294,11 @@ final class UserController extends BaseController
                 if ($user_id) {
                     $billed_u = $u * $rate;
                     $billed_d = $d * $rate;
+                    if ($singBox) {
+                        // Match integer byte counters and keep transfer_today equal to u + d.
+                        $billed_u = (int) round($billed_u);
+                        $billed_d = (int) round($billed_d);
+                    }
 
                     (new User())->where('id', $user_id)->incrementEach([
                         'u' => $billed_u,
